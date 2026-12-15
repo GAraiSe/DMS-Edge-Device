@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DMS Edge AI — Driver Monitoring Dashboard</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/>
+            <circle cx="12" cy="12" r="3"/>
+          </svg>
+        </div>
+        <div>
+          <h1 class="brand-title">DMS Edge AI</h1>
+          <p class="brand-sub">Hệ thống Giám sát Tài xế Thời gian thực</p>
+        </div>
+      </div>
+
+      <div id="statusBanner" class="status-banner level-normal">
+        <span class="status-dot"></span>
+        <div class="status-text">
+          <span id="statusLevel" class="status-level">AN TOÀN</span>
+          <span id="statusReason" class="status-reason">Đang kết nối hệ thống...</span>
+        </div>
+      </div>
+
+      <div class="header-metrics">
+        <div class="metric-pill">
+          <span class="pill-label">FPS</span>
+          <span id="hdrFps" class="pill-val mono">0.0</span>
+        </div>
+        <div class="metric-pill">
+          <span class="pill-label">Latency</span>
+          <span id="hdrLatency" class="pill-val mono">0.0 ms</span>
+        </div>
+        <div class="metric-pill hide-sm">
+          <span class="pill-label">Backend</span>
+          <span id="hdrBackend" class="pill-val mono">--</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main 2-column Cockpit Layout -->
+    <main class="main-grid">
+      <!-- Left Column: Live Video + Chart + Events -->
+      <section class="left-col">
+        <!-- Live Camera Viewport -->
+        <div id="videoCard" class="card video-card">
+          <div class="card-header">
+            <div class="card-title-group">
+              <span id="liveDot" class="live-indicator"></span>
+              <h2>Camera Giám sát Trực tiếp</h2>
+              <span id="faceBadge" class="badge badge-muted">Chưa thấy mặt</span>
+            </div>
+            <div class="video-actions">
+              <button class="icon-btn" id="btnMirror" title="Lật gương camera">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M12 3v18M8 7l-5 5 5 5M16 7l5 5-5 5"/>
+                </svg>
+              </button>
+              <button class="icon-btn" id="btnSnapshot" title="Lưu ảnh & clip sự kiện từ Ring Buffer">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/>
+                  <circle cx="12" cy="13" r="4"/>
+                </svg>
+              </button>
+              <button class="icon-btn" id="btnFullscreen" title="Toàn màn hình">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="video-stage" id="videoStage">
+            <img id="videoFeed" src="/video_feed" alt="DMS Live Stream" />
+            <div class="video-hud-overlay">
+              <div class="hud-chip">
+                <span>YuNet</span>
+                <strong id="hudFaceScore" class="mono">0.00</strong>
+              </div>
+              <div class="hud-chip">
+                <span>Nhắm liên tục</span>
+                <strong id="hudClosedSec" class="mono">0.0s</strong>
+              </div>
+              <div class="hud-chip">
+                <span>Mất tập trung</span>
+                <strong id="hudDistSec" class="mono">0.0s</strong>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Realtime Telemetry Chart -->
+        <div class="card chart-card">
+          <div class="card-header">
+            <div class="card-title-group">
+              <h2>Biểu đồ Tín hiệu Thời gian thực (30 giây)</h2>
+            </div>
+            <div class="chart-legend">
+              <span class="legend-item"><i class="dot dot-eye"></i>Nhắm mắt</span>
+              <span class="legend-item"><i class="dot dot-yawn"></i>Ngáp</span>
+              <span class="legend-item"><i class="dot dot-perclos"></i>PERCLOS</span>
+            </div>
+          </div>
+          <div class="chart-wrap">
+            <canvas id="telemetryChart"></canvas>
+          </div>
+        </div>
+
+        <!-- Recorded Events Gallery -->
+        <div class="card events-card">
+          <div class="card-header">
+            <div class="card-title-group">
+              <h2>Thư viện Sự kiện Cảnh báo</h2>
+              <span id="eventCountBadge" class="badge badge-muted">0 sự kiện</span>
+            </div>
+            <button class="btn-ghost" id="btnRefreshEvents">Làm mới</button>
+          </div>
+          <div id="eventsGrid" class="events-grid">
+            <div class="empty-state">Chưa có sự kiện nào được ghi trong thư mục <code>events/</code>.</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Column: Drowsiness + Head Pose + Distraction + Controls -->
+      <aside class="right-col">
+        <!-- Drowsiness & PERCLOS Card -->
+        <div class="card">
+          <div class="card-header">
+            <h2>Buồn ngủ &amp; PERCLOS</h2>
+            <span class="sub-hint">Cửa sổ 30s</span>
+          </div>
+
+          <div class="drowsy-layout">
+            <div class="gauge-box">
+              <svg class="gauge-svg" viewBox="0 0 120 120">
+                <circle class="gauge-bg" cx="60" cy="60" r="48" />
+                <circle id="perclosArc" class="gauge-fill" cx="60" cy="60" r="48" />
+              </svg>
+              <div class="gauge-center">
+                <span id="perclosValue" class="gauge-num mono">0.0%</span>
+                <span class="gauge-label">PERCLOS</span>
+              </div>
+            </div>
+
+            <div class="bars-col">
+              <div class="prob-row">
+                <div class="prob-meta">
+                  <span>Nhắm mắt (Eye)</span>
+                  <strong id="valEye" class="mono">0%</strong>
+                </div>
+                <div class="progress-track">
+                  <div id="barEye" class="progress-bar bar-eye"></div>
+                </div>
+              </div>
+
+              <div class="prob-row">
+                <div class="prob-meta">
+                  <span>Ngáp (Yawn)</span>
+                  <strong id="valYawn" class="mono">0%</strong>
+                </div>
+                <div class="progress-track">
+                  <div id="barYawn" class="progress-bar bar-yawn"></div>
+                </div>
+              </div>
+
+              <div class="prob-row">
+                <div class="prob-meta">
+                  <span>Buồn ngủ (Core)</span>
+                  <strong id="valDrowsy" class="mono">0%</strong>
+                </div>
+                <div class="progress-track">
+                  <div id="barDrowsy" class="progress-bar bar-drowsy"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="mini-stats-row">
+            <div class="mini-stat">
+              <span class="mini-label">Nhắm mắt liên tục</span>
+              <span id="statClosedSec" class="mini-val mono">0.0 s</span>
+            </div>
+            <div class="mini-stat">
+              <span class="mini-label">Ngáp trong 30s</span>
+              <span id="statYawnSec" class="mini-val mono">0.0 s</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Head Pose Card -->
+        <div class="card">
+          <div class="card-header">
+            <h2>Tư thế Đầu (3D Pose)</h2>
+            <button class="btn-ghost" id="btnCalibrate" title="Phím tắt: C">Hiệu chuẩn (C)</button>
+          </div>
+
+          <div class="pose-layout">
+            <div class="pose-radar" title="Hướng nhìn Yaw / Pitch">
+              <div class="radar-ring"></div>
+              <div class="radar-cross-h"></div>
+              <div class="radar-cross-v"></div>
+              <div id="poseDot" class="radar-dot"></div>
+            </div>
+            <div class="pose-values">
+              <div class="pose-item">
+                <span>Yaw (Quay trái/phải)</span>
+                <strong id="valYaw" class="mono">0.0°</strong>
+              </div>
+              <div class="pose-item">
+                <span>Pitch (Cúi/ngẩng)</span>
+                <strong id="valPitch" class="mono">0.0°</strong>
+              </div>
+              <div class="pose-item">
+                <span>Roll (Nghiêng đầu)</span>
+                <strong id="valRoll" class="mono">0.0°</strong>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Distraction Classifier Card -->
+        <div class="card">
+          <div class="card-header">
+            <h2>Hành vi Cabin (10 lớp)</h2>
+            <span id="distStatusBadge" class="badge badge-ok">An toàn</span>
+          </div>
+
+          <div class="dist-main">
+            <div>
+              <div id="distLabelVi" class="dist-title">Lái xe an toàn</div>
+              <div id="distClassName" class="dist-sub mono">c0_safe_driving</div>
+            </div>
+            <div class="dist-conf-box">
+              <span id="distConf" class="mono">0%</span>
+            </div>
+          </div>
+
+          <div id="distTopList" class="dist-top-list">
+            <!-- Populated dynamically -->
+          </div>
+        </div>
+
+        <!-- Controls & Thresholds Card -->
+        <div class="card">
+          <div class="card-header">
+            <h2>Điều khiển &amp; Tinh chỉnh Ngưỡng</h2>
+          </div>
+
+          <div class="action-buttons">
+            <button class="btn-primary" id="btnReset" title="Phím tắt: R">Reset PERCLOS (R)</button>
+            <button class="btn-secondary" id="btnCalibrate2" title="Phím tắt: C">Hiệu chuẩn Đầu</button>
+          </div>
+
+          <div class="toggles-grid">
+            <label class="toggle-item">
+              <span>Distraction AI (D)</span>
+              <input type="checkbox" id="chkDistraction" />
+              <span class="switch"></span>
+            </label>
+            <label class="toggle-item">
+              <span>Cảnh báo Gục đầu</span>
+              <input type="checkbox" id="chkPoseAlert" />
+              <span class="switch"></span>
+            </label>
+            <label class="toggle-item">
+              <span>Âm thanh Cảnh báo</span>
+              <input type="checkbox" id="chkAudio" />
+              <span class="switch"></span>
+            </label>
+            <label class="toggle-item">
+              <span>Khung mặt Overlay</span>
+              <input type="checkbox" id="chkOverlay" />
+              <span class="switch"></span>
+            </label>
+          </div>
+
+          <div class="sliders-box">
+            <div class="slider-row">
+              <div class="slider-meta">
+                <span>Ngưỡng nhắm mắt</span>
+                <strong id="lblEyeThresh" class="mono">0.65</strong>
+              </div>
+              <input type="range" id="rngEyeThresh" min="0.30" max="0.90" step="0.05" value="0.65" />
+            </div>
+            <div class="slider-row">
+              <div class="slider-meta">
+                <span>Ngưỡng ngáp</span>
+                <strong id="lblYawnThresh" class="mono">0.70</strong>
+              </div>
+              <input type="range" id="rngYawnThresh" min="0.30" max="0.95" step="0.05" value="0.70" />
+            </div>
+            <div class="slider-row">
+              <div class="slider-meta">
+                <span>Ngưỡng mất tập trung</span>
+                <strong id="lblDistConf" class="mono">0.75</strong>
+              </div>
+              <input type="range" id="rngDistConf" min="0.40" max="0.95" step="0.05" value="0.75" />
+            </div>
+            <div class="slider-row">
+              <div class="slider-meta">
+                <span>Góc gục đầu (Pitch)</span>
+                <strong id="lblPitchThresh" class="mono">-25°</strong>
+              </div>
+              <input type="range" id="rngPitchThresh" min="-40" max="-10" step="1" value="-25" />
+            </div>
+          </div>
+        </div>
+
+        <!-- Live Alert Log -->
+        <div class="card">
+          <div class="card-header">
+            <h2>Nhật ký Cảnh báo Phiên</h2>
+          </div>
+          <div id="alertLog" class="alert-log">
+            <div class="empty-state">Chưa có cảnh báo nào trong phiên này.</div>
+          </div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <!-- Event Detail Modal -->
+  <div id="eventModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" id="modalBackdrop"></div>
+    <div class="modal-content">
+      <div class="modal-header">
+        <h3 id="modalTitle">Chi tiết Sự kiện</h3>
+        <button class="icon-btn" id="modalClose" aria-label="Đóng">&times;</button>
+      </div>
+      <div class="modal-body">
+        <img id="modalImg" src="" alt="Event Snapshot" />
+        <div id="modalMeta" class="modal-meta"></div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

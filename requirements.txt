@@ -1,0 +1,6 @@
+# DMS Edge AI — Runtime Dependencies (Windows PC & Edge Linux)
+numpy>=1.26.0,<3.0
+opencv-python>=4.8.0
+onnxruntime>=1.17.0
+PyYAML>=6.0
+Pillow>=10.0.0

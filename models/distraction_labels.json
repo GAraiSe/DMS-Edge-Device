@@ -1,0 +1,15 @@
+{
+  "num_classes": 10,
+  "classes": [
+    "c0_safe_driving",
+    "c1_texting_right",
+    "c2_talking_phone_right",
+    "c3_texting_left",
+    "c4_talking_phone_left",
+    "c5_operating_radio",
+    "c6_drinking",
+    "c7_reaching_behind",
+    "c8_hair_makeup",
+    "c9_talking_passenger"
+  ]
+}

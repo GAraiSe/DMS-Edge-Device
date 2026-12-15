@@ -1,0 +1,45 @@
+# Cấu hình chuẩn cho hệ thống DMS Edge AI (Jetson + Android)
+project:
+  name: DMS_Edge_AI
+  license_policy: Apache-2.0 / MIT only (No AGPL-3.0)
+
+model:
+  face_detector: face_detection_yunet_2023mar.onnx
+  backbone: mobilenetv4_conv_small.e2400_r224_in1k
+  img_size: 112
+  dropout: 0.2
+  tasks:
+    eye_classes: ["open", "closed"]
+    yawn_classes: ["no_yawn", "yawn"]
+    drowsy_classes: ["alert", "drowsy"]
+    head_pose: ["yaw", "pitch", "roll"]
+
+train:
+  batch_size: 128
+  epochs: 25
+  lr: 0.001
+  weight_decay: 0.0001
+  num_workers: 2
+  loss_weights:
+    drowsy: 1.0
+    eye: 0.7
+    yawn: 0.7
+    pose: 0.3
+
+temporal_engine:
+  target_fps: 15
+  window_seconds: 30
+  perclos_warning_threshold: 0.15
+  perclos_critical_threshold: 0.20
+  consec_closed_sec_critical: 1.5
+  head_drop_pitch_deg: -25.0
+
+deploy:
+  jetson:
+    jetpack_min: "6.2.3"
+    precision: "fp16"  # Mặc định FP16 an toàn; dùng INT8 sau khi kiểm chứng sai số < 1.5%
+    ring_buffer_frames: 150
+  android:
+    runtime: "LiteRT 2.4.0 (CompiledModel API)"
+    camera_resolution: "640x480"
+    thermal_throttle_fps: 15
