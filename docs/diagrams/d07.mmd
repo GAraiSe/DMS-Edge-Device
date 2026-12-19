@@ -1,0 +1,16 @@
+flowchart TD
+    START["Cập nhật mỗi frame (dt ∈ [0.001s, 0.5s])"] --> HAS_FACE{"Có FaceResult?"}
+    HAS_FACE -->|"No"| NF["update_no_face(dt, is_occluded)\nconsec_no_face_sec += dt\nReset consec_closed / yaw / drowsy"]
+    NF --> NF_C{"no_face >= 10s\nhoặc (occluded & >= 5s)?"}
+    NF_C -->|"Yes"| CRIT["ALERT_LEVEL_2_CRITICAL"]
+    NF_C -->|"No"| NF_W{"no_face >= 5s?"}
+    NF_W -->|"Yes"| WARN["ALERT_LEVEL_1_WARNING"]
+    NF_W -->|"No"| NORM["NORMAL"]
+
+    HAS_FACE -->|"Yes"| WIN["Cập nhật Sliding Window 30s (deque)\nis_closed = eye_prob >= 0.45\nis_yawn = yawn_prob >= 0.50\nTính PERCLOS (warmup >= 2.0s)"]
+    WIN --> CNT["Cập nhật bộ đếm liên tục:\nconsec_closed_sec (reset khi mở mắt)\nconsec_yaw_away_sec (|yaw| >= 35°)\nconsec_drowsy_sec (+dt nếu >=0.70, decay -2*dt)"]
+    CNT --> C2{"Ngưỡng Cấp 2 (CRITICAL)?\n1. consec_closed >= 1.5s\n2. PERCLOS >= 20%\n3. pitch < -25° (gục đầu)\n4. yaw_away >= 5.0s"}
+    C2 -->|"Yes"| CRIT
+    C2 -->|"No"| C1{"Ngưỡng Cấp 1 (WARNING)?\n1. PERCLOS >= 15%\n2. consec_drowsy >= 2.5s\n3. yawn_sec/30s >= 4.0s\n4. yaw_away >= 3.0s"}
+    C1 -->|"Yes"| WARN
+    C1 -->|"No"| NORM

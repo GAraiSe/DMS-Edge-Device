@@ -1,0 +1,27 @@
+# MediaMTX configuration for DMS Edge AI (CP-3 / DMS-10)
+# Thay thế MJPEG HTTP bằng WebRTC độ trễ thấp (<300ms) cho Android Companion App (Zero-SIM LAN/Wi-Fi Direct).
+
+logLevel: info
+logDestinations: [stdout]
+
+# RTSP đầu vào từ pipeline Edge (GStreamer x264enc trên Jetson Orin Nano hoặc RK3576 hardware H.264)
+rtsp: yes
+rtspAddress: :8554
+protocols: [udp, tcp]
+
+# WebRTC đầu ra (WHEP) cho Android Companion App & trình duyệt
+webrtc: yes
+webrtcAddress: :8889
+webrtcAllowOrigin: '*'
+webrtcLocalUDPAddress: :8189
+
+# Tắt các giao thức không cần thiết để tiết kiệm RAM trên Edge
+rtmp: no
+hls: no
+srt: no
+
+paths:
+  dms:
+    source: publisher
+    # Giới hạn 2 client cùng lúc (1 màn hình căn chỉnh + 1 app tài xế) để giảm tải CPU
+    maxReaders: 2

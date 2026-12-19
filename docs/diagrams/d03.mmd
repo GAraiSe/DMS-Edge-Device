@@ -1,0 +1,11 @@
+flowchart LR
+    SRC["Nguồn đầu vào\nindex (0,1..) / RTSP / HTTP / File"] --> MODE{"use_csi?"}
+    MODE -->|"True (Jetson)"| GST["GStreamer Pipeline\nnvarguscamerasrc (NVMM NV12)\n-> nvvidconv (BGRx) -> videoconvert (BGR)\n-> appsink (max-buffers=1, drop=true)"]
+    MODE -->|"False (PC/Linux)"| OS{"Windows & int?"}
+    OS -->|"Yes"| DSHOW["cv2.VideoCapture(idx, CAP_DSHOW)\nFallback -> default backend"]
+    OS -->|"No"| V4L["cv2.VideoCapture(src)\nCAP_PROP_BUFFERSIZE = 1"]
+    GST & DSHOW & V4L --> LIVE{"is_live?"}
+    LIVE -->|"True"| THR["Daemon Thread: _reader_loop()\nGhi đè _latest_frame + _latest_ts\n(Mutex _lock, hủy frame cũ)"]
+    LIVE -->|"False (Offline File)"| SEQ["Đọc tuần tự cap.read()\nReplay tất định, không drop frame"]
+    THR --> READ["read(timeout_sec=2.0)\nTrả (ok, frame_bgr, ts) & xóa cache"]
+    SEQ --> READ

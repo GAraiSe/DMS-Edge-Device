@@ -6,7 +6,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 import json
 import mimetypes
 import threading
@@ -17,24 +17,12 @@ import numpy as np
 from .alert_manager import AlertManager
 from .camera import LatestFrameCamera
 from .config import DMSConfig
+from .driver_analytics import DriverFaceID, DriverMatch, DriverSafetyScorer, EyeGazeEstimator, GazeResult
 from .face_stage import FaceResult, FaceStage
-from .inference import CorePrediction, DMSCoreEngine, DistractionEngine, DistractionPrediction
+from .inference import CorePrediction, DMSCoreEngine
 from .ring_buffer import EventRingBuffer
-from .temporal_engine import PERCLOSTemporalEngine, TemporalState
-
-
-DISTRACTION_LABELS_VI: Dict[str, str] = {
-    "c0_safe_driving": "Lái xe an toàn",
-    "c1_texting_right": "Nhắn tin tay phải",
-    "c2_talking_phone_right": "Nghe điện thoại tay phải",
-    "c3_texting_left": "Nhắn tin tay trái",
-    "c4_talking_phone_left": "Nghe điện thoại tay trái",
-    "c5_operating_radio": "Chỉnh radio / màn hình",
-    "c6_drinking": "Uống nước",
-    "c7_reaching_behind": "Với tay ra phía sau",
-    "c8_hair_makeup": "Chỉnh tóc / trang điểm",
-    "c9_talking_passenger": "Nói chuyện với hành khách",
-}
+from .stm32_bridge import MockSTM32Worker, STM32UartWorker, temporal_to_stm32_payload
+from .temporal_engine import PERCLOSTemporalEngine, TemporalState, is_frame_occluded
 
 LEVEL_COLORS_BGR: Dict[str, Tuple[int, int, int]] = {
     "NORMAL": (129, 185, 16),             # Emerald #10b981
@@ -122,10 +110,15 @@ def _make_placeholder_jpeg(title: str, subtitle: str, width: int = 640, height: 
 def _format_reason_vi(reason: str) -> str:
     """Convert ASCII temporal engine reasons to accented Vietnamese for UI display."""
     mapping = [
+        ("Camera bi che khuat", "Camera bị che khuất"),
+        ("Mat khuon mat qua lau", "Mất khuôn mặt quá lâu"),
         ("Nham mat lien tuc", "Nhắm mắt liên tục"),
         ("PERCLOS cao", "PERCLOS cao"),
         ("PERCLOS canh bao", "PERCLOS cảnh báo"),
+        ("Dau hieu buon ngu", "Dấu hiệu buồn ngủ"),
         ("Guc dau", "Gục đầu"),
+        ("Quay dau mat tap trung", "Quay đầu mất tập trung"),
+        ("Quay dau nhin ngang", "Quay đầu nhìn ngang"),
         ("Ngap nhieu", "Ngáp nhiều"),
         ("Mat tap trung:", "Mất tập trung:"),
         ("Binh thuong", "Lái xe bình thường"),
@@ -135,9 +128,6 @@ def _format_reason_vi(reason: str) -> str:
     for src, dst in mapping:
         if src in out:
             out = out.replace(src, dst)
-    for cls_key, vi_name in DISTRACTION_LABELS_VI.items():
-        if cls_key in out:
-            out = out.replace(cls_key, vi_name)
     return out
 
 
@@ -149,8 +139,6 @@ class DMSWebController:
         cfg: DMSConfig,
         yunet_path: str,
         core_path: str,
-        distraction_path: Optional[str],
-        distraction_labels_path: Optional[str],
         source: str = "0",
         width: int = 640,
         height: int = 480,
@@ -161,6 +149,10 @@ class DMSWebController:
         enable_audio: bool = True,
         enable_pose_alert: bool = True,
         prefer_cuda: bool = True,
+        serial_port: Optional[str] = None,
+        baudrate: int = 115200,
+        mock_stm32: bool = False,
+        webrtc_url: str = "",
     ):
         self.cfg = cfg
         self.source = source
@@ -176,16 +168,6 @@ class DMSWebController:
             margin=cfg.face_margin,
         )
         self.core_engine = DMSCoreEngine(core_path, prefer_cuda=prefer_cuda)
-
-        self.distraction_engine: Optional[DistractionEngine] = None
-        if distraction_path and Path(distraction_path).exists():
-            self.distraction_engine = DistractionEngine(
-                model_path=distraction_path,
-                labels_json=distraction_labels_path,
-                img_size=cfg.distraction_img_size,
-                prefer_cuda=prefer_cuda,
-                conf_threshold=cfg.distraction_conf_threshold,
-            )
 
         self.camera: Optional[LatestFrameCamera] = None
         self.camera_ok = False
@@ -209,8 +191,6 @@ class DMSWebController:
             else cfg.target_fps
         )
         self.effective_fps = effective_fps
-        cam_fps = self.camera.fps if self.camera is not None else float(fps)
-        self.dist_interval = max(1, int(round(max(effective_fps, cam_fps) / max(1.0, cfg.distraction_fps))))
 
         self.temporal = PERCLOSTemporalEngine(
             fps=effective_fps,
@@ -219,8 +199,14 @@ class DMSWebController:
             perclos_critical=cfg.perclos_critical_threshold,
             consec_closed_sec_critical=cfg.consec_closed_sec_critical,
             head_drop_pitch_deg=cfg.head_drop_pitch_deg,
+            yaw_distraction_deg=cfg.yaw_distraction_deg,
+            yaw_distraction_sec_warning=cfg.yaw_distraction_sec_warning,
+            yaw_distraction_sec_critical=cfg.yaw_distraction_sec_critical,
+            no_face_sec_warning=cfg.no_face_sec_warning,
+            no_face_sec_critical=cfg.no_face_sec_critical,
             eye_closed_threshold=cfg.eye_closed_prob_threshold,
             yawn_threshold=cfg.yawn_prob_threshold,
+            drowsy_prob_threshold=cfg.drowsy_prob_threshold,
             yawn_sec_warning=cfg.yawn_sec_warning,
             distraction_sec_warning=cfg.distraction_sec_warning,
             enable_pose_alert=enable_pose_alert,
@@ -229,12 +215,29 @@ class DMSWebController:
             max_frames=cfg.ring_buffer_frames,
             fps=effective_fps,
             events_dir=str(self.events_dir),
+            max_storage_mb=cfg.max_events_storage_mb,
         )
         self.alerts = AlertManager(enable_audio=enable_audio, cooldown_sec=cfg.alert_cooldown_sec)
 
+        self.webrtc_url = str(webrtc_url or "")
+        self.gaze_estimator = EyeGazeEstimator()
+        self.face_id = DriverFaceID()
+        self.safety_scorer = DriverSafetyScorer()
+        self._last_aligned_face: Optional[np.ndarray] = None
+        self._last_driver_match: DriverMatch = DriverMatch("unknown", "Chưa đăng ký tài xế", 0.0, False)
+        self._last_gaze: GazeResult = GazeResult(0.0, 0.0, False, "CENTER")
+
+        self.stm32_worker = None
+        self._stm32_seq = 1
+        if serial_port:
+            self.stm32_worker = STM32UartWorker(port=serial_port, baudrate=baudrate)
+            self.stm32_worker.start()
+        elif mock_stm32:
+            self.stm32_worker = MockSTM32Worker()
+            self.stm32_worker.start()
+
         # Runtime toggles
         self._ctrl_lock = threading.Lock()
-        self.dist_enabled = self.distraction_engine is not None
         self.overlay_enabled = True
         self.mirror_enabled = True
 
@@ -251,7 +254,6 @@ class DMSWebController:
         self._last_logged_ts = 0.0
         self._eye_ema: Optional[float] = None
         self._yawn_ema: Optional[float] = None
-        self._last_dist: Optional[DistractionPrediction] = None
         self._latest_state: Dict[str, Any] = self._build_initial_state()
 
         self._stop_event = threading.Event()
@@ -268,7 +270,6 @@ class DMSWebController:
             "fps": 0.0,
             "latency_ms": 0.0,
             "backend_core": self.core_engine.backend,
-            "backend_distraction": self.distraction_engine.backend if self.distraction_engine else "OFF",
             "face_detected": False,
             "face_score": 0.0,
             "yaw": 0.0,
@@ -282,35 +283,37 @@ class DMSWebController:
             "perclos": 0.0,
             "consec_closed_sec": 0.0,
             "yawn_sec_in_window": 0.0,
-            "distracted_sec": 0.0,
-            "distraction": {
-                "available": self.distraction_engine is not None,
-                "enabled": self.dist_enabled,
-                "class_index": 0,
-                "class_name": "c0_safe_driving",
-                "label_vi": DISTRACTION_LABELS_VI["c0_safe_driving"],
-                "confidence": 0.0,
-                "is_distracted": False,
-                "top_classes": [],
+            "no_face_sec": 0.0,
+            "yaw_away_sec": 0.0,
+            "webrtc_url": self.webrtc_url,
+            "gaze": {
+                "gaze_x": self._last_gaze.gaze_x,
+                "gaze_y": self._last_gaze.gaze_y,
+                "looking_away": self._last_gaze.looking_away,
+                "direction": self._last_gaze.direction,
+                "backend": self._last_gaze.backend,
             },
+            "driver": {
+                "driver_id": self._last_driver_match.driver_id,
+                "name": self._last_driver_match.name,
+                "similarity": self._last_driver_match.similarity,
+                "verified": self._last_driver_match.verified,
+                "backend": self._last_driver_match.backend,
+            },
+            "safety_score": self.safety_scorer.snapshot(),
+            "stm32": self.stm32_worker.snapshot() if self.stm32_worker else None,
             "settings": self._get_settings_dict(),
             "alert_history": [],
         }
 
     def _get_settings_dict(self) -> Dict[str, Any]:
         return {
-            "distraction_available": self.distraction_engine is not None,
-            "distraction_enabled": self.dist_enabled,
             "audio_enabled": self.alerts.enable_audio,
             "pose_alert_enabled": self.temporal.enable_pose_alert,
             "overlay_enabled": self.overlay_enabled,
             "mirror_enabled": self.mirror_enabled,
             "eye_thresh": round(self.temporal.eye_closed_threshold, 2),
             "yawn_thresh": round(self.temporal.yawn_threshold, 2),
-            "distraction_conf": round(
-                self.distraction_engine.conf_threshold if self.distraction_engine else self.cfg.distraction_conf_threshold,
-                2,
-            ),
             "pitch_thresh": round(self.temporal.head_drop_pitch_deg, 1),
             "perclos_warning": round(self.temporal.perclos_warning, 2),
             "perclos_critical": round(self.temporal.perclos_critical, 2),
@@ -329,6 +332,8 @@ class DMSWebController:
             self._worker.join(timeout=3.0)
         if self.camera is not None:
             self.camera.release()
+        if self.stm32_worker is not None:
+            self.stm32_worker.close()
         self.ring_buffer.wait_pending(timeout_sec=3.0)
 
     def _publish_jpeg(self, jpeg_bytes: bytes) -> None:
@@ -347,6 +352,14 @@ class DMSWebController:
         with self._state_lock:
             return dict(self._latest_state)
 
+    def enroll_current_driver(self, driver_id: str, name: str) -> Dict[str, Any]:
+        with self._ctrl_lock:
+            if self._last_aligned_face is None:
+                return {"ok": False, "message": "Chưa thấy khuôn mặt tài xế để đăng ký"}
+            match = self.face_id.enroll(driver_id or "driver_01", name or "Tài xế chính", self._last_aligned_face)
+            self._last_driver_match = match
+            return {"ok": True, "message": f"Đã đăng ký Face ID cho {match.name}", "driver_id": match.driver_id}
+
     def handle_control(self, action: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         with self._ctrl_lock:
             if action == "calibrate":
@@ -357,15 +370,6 @@ class DMSWebController:
                 self._eye_ema = None
                 self._yawn_ema = None
                 msg = "Đã đặt lại bộ đếm PERCLOS & cảnh báo"
-            elif action == "toggle_distraction":
-                if self.distraction_engine is not None:
-                    self.dist_enabled = not self.dist_enabled
-                    self.distraction_engine.reset()
-                    if not self.dist_enabled:
-                        self._last_dist = None
-                    msg = f"Phân loại mất tập trung: {'BẬT' if self.dist_enabled else 'TẮT'}"
-                else:
-                    msg = "Không tìm thấy model Distraction"
             elif action == "toggle_audio":
                 self.alerts.enable_audio = not self.alerts.enable_audio
                 msg = f"Cảnh báo âm thanh: {'BẬT' if self.alerts.enable_audio else 'TẮT'}"
@@ -383,8 +387,6 @@ class DMSWebController:
                     self.temporal.eye_closed_threshold = float(np.clip(float(payload["eye_thresh"]), 0.2, 0.95))
                 if "yawn_thresh" in payload:
                     self.temporal.yawn_threshold = float(np.clip(float(payload["yawn_thresh"]), 0.2, 0.95))
-                if "distraction_conf" in payload and self.distraction_engine is not None:
-                    self.distraction_engine.conf_threshold = float(np.clip(float(payload["distraction_conf"]), 0.3, 0.98))
                 if "pitch_thresh" in payload:
                     self.temporal.head_drop_pitch_deg = float(np.clip(float(payload["pitch_thresh"]), -45.0, -5.0))
                 msg = "Đã cập nhật ngưỡng phát hiện"
@@ -398,7 +400,6 @@ class DMSWebController:
                         "consec_closed_sec": round(float(st.get("consec_closed_sec", 0.0)), 2),
                         "eye_closed_prob": round(float(st.get("eye_closed_prob", 0.0)), 4),
                         "yawn_prob": round(float(st.get("yawn_prob", 0.0)), 4),
-                        "distraction": st.get("distraction", {}).get("class_name"),
                     },
                     force=True,
                 )
@@ -412,10 +413,32 @@ class DMSWebController:
             self._latest_state["settings"] = settings
         return {"ok": True, "message": msg, "settings": settings}
 
+    @staticmethod
+    def _parse_event_timestamp(stem: str) -> Tuple[str, str]:
+        raw = stem
+        for prefix in ("dms_event_", "dms_capture_"):
+            if raw.startswith(prefix):
+                raw = raw[len(prefix):]
+                break
+        for fmt in ("%Y%m%d_%H%M%S_%f", "%Y%m%d_%H%M%S"):
+            try:
+                dt = datetime.strptime(raw, fmt)
+                return raw, dt.strftime("%d/%m/%Y %H:%M:%S")
+            except ValueError:
+                continue
+        return raw, raw
+
     def list_events(self, limit: int = 24) -> List[Dict[str, Any]]:
         if not self.events_dir.exists():
             return []
-        json_files = sorted(self.events_dir.glob("dms_event_*.json"), reverse=True)[:limit]
+        candidates = list(self.events_dir.glob("dms_event_*.json")) + list(
+            self.events_dir.glob("dms_capture_*.json")
+        )
+        json_files = sorted(
+            candidates,
+            key=lambda p: self._parse_event_timestamp(p.stem)[0],
+            reverse=True,
+        )[:limit]
         items: List[Dict[str, Any]] = []
         for jf in json_files:
             stem = jf.stem
@@ -428,26 +451,21 @@ class DMSWebController:
             except Exception:
                 meta = {}
 
-            # Parse timestamp from filename dms_event_YYYYMMDD_HHMMSS
-            display_time = stem.replace("dms_event_", "")
-            try:
-                dt = datetime.strptime(display_time, "%Y%m%d_%H%M%S")
-                display_time = dt.strftime("%d/%m/%Y %H:%M:%S")
-            except ValueError:
-                pass
+            _, display_time = self._parse_event_timestamp(stem)
+            default_level = (
+                "ALERT_LEVEL_1_WARNING" if stem.startswith("dms_capture_") else "ALERT_LEVEL_2_CRITICAL"
+            )
 
             items.append(
                 {
                     "id": stem,
                     "time": display_time,
-                    "level": meta.get("level", "ALERT_LEVEL_2_CRITICAL"),
+                    "level": meta.get("level", default_level),
                     "reason": _format_reason_vi(str(meta.get("reason", "Sự kiện DMS"))),
                     "perclos": meta.get("perclos"),
                     "consec_closed_sec": meta.get("consec_closed_sec"),
                     "eye_closed_prob": meta.get("eye_closed_prob"),
                     "yawn_prob": meta.get("yawn_prob"),
-                    "distraction": meta.get("distraction"),
-                    "distraction_vi": DISTRACTION_LABELS_VI.get(str(meta.get("distraction", "")), ""),
                     "image_url": f"/events/{jpg_file.name}" if jpg_file.exists() else None,
                     "video_url": f"/events/{mp4_file.name}" if mp4_file.exists() else None,
                 }
@@ -481,7 +499,6 @@ class DMSWebController:
             with self._ctrl_lock:
                 mirror = self.mirror_enabled
                 overlay = self.overlay_enabled
-                dist_on = self.dist_enabled
 
             if mirror and self.camera.is_live:
                 frame = cv2.flip(frame, 1)
@@ -497,14 +514,11 @@ class DMSWebController:
                 face = self.face_stage.process(frame)
                 core_pred: Optional[CorePrediction] = None
 
-                if dist_on and self.distraction_engine is not None and (frame_count % self.dist_interval == 0):
-                    self._last_dist = self.distraction_engine.predict(frame)
-                elif not dist_on:
-                    self._last_dist = None
-
-                last_dist = self._last_dist
-
                 if face is not None:
+                    self._last_aligned_face = face.aligned_bgr.copy()
+                    self._last_gaze = self.gaze_estimator.estimate(face.aligned_bgr)
+                    if frame_count % 15 == 0:
+                        self._last_driver_match = self.face_id.identify(face.aligned_bgr)
                     core_pred = self.core_engine.predict(face.tensor_nchw)
                     self._eye_ema = (
                         core_pred.eye_closed_prob
@@ -520,18 +534,15 @@ class DMSWebController:
                         eye_closed_prob=self._eye_ema,
                         yawn_prob=self._yawn_ema,
                         pitch_deg=face.pitch,
-                        is_distracted=(last_dist.is_distracted if last_dist else False),
-                        distraction_label=(last_dist.class_name if last_dist else None),
+                        yaw_deg=face.yaw,
+                        drowsy_prob=core_pred.drowsy_prob,
                         dt_sec=(dt_real if self.camera.is_live else None),
                     )
                 else:
-                    state = TemporalState(
-                        level="NORMAL",
-                        perclos=0.0,
-                        consec_closed_sec=0.0,
-                        yawn_sec_in_window=0.0,
-                        distracted_sec=0.0,
-                        reason="Khong thay khuon mat",
+                    occluded = is_frame_occluded(frame, self.cfg.occlusion_luma_std_threshold)
+                    state = self.temporal.update_no_face(
+                        dt_sec=(dt_real if self.camera.is_live else None),
+                        is_occluded=occluded,
                     )
 
                 settings_snap = self._get_settings_dict()
@@ -541,18 +552,46 @@ class DMSWebController:
             infer_ms = (time.perf_counter() - t0) * 1000.0
 
             self.alerts.notify(state)
-            if state.level == "ALERT_LEVEL_2_CRITICAL":
-                self.ring_buffer.trigger_dump(
-                    metadata={
-                        "level": state.level,
-                        "reason": state.reason,
-                        "perclos": round(state.perclos, 4),
-                        "consec_closed_sec": round(state.consec_closed_sec, 2),
-                        "eye_closed_prob": round(core_pred.eye_closed_prob, 4) if core_pred else None,
-                        "yawn_prob": round(core_pred.yawn_prob, 4) if core_pred else None,
-                        "distraction": last_dist.class_name if last_dist else None,
-                    }
+            self.safety_scorer.record(
+                level=state.level,
+                reason=state.reason,
+                gaze_looking_away=(self._last_gaze.looking_away if face is not None else False),
+            )
+
+            stm32_snap = None
+            if self.stm32_worker is not None:
+                _, w_img = frame.shape[:2]
+                dx = int((face.bbox[0] + face.bbox[2] // 2) - (w_img // 2)) if face is not None else None
+                ai_msg = temporal_to_stm32_payload(
+                    sequence=self._stm32_seq,
+                    temporal_level=state.level,
+                    temporal_reason=state.reason,
+                    consec_closed_sec=state.consec_closed_sec,
+                    face_valid=(face is not None),
+                    ear=None,
+                    mar=None,
+                    pitch=(face.pitch if face else None),
+                    yaw=(face.yaw if face else None),
+                    roll=(face.roll if face else None),
+                    delta_x=dx,
                 )
+                self._stm32_seq = (self._stm32_seq + 1) & 0xFFFFFFFF
+                self.stm32_worker.submit(ai_msg)
+                stm32_snap = self.stm32_worker.snapshot()
+
+            event_meta = {
+                "level": state.level,
+                "reason": state.reason,
+                "perclos": round(state.perclos, 4),
+                "consec_closed_sec": round(state.consec_closed_sec, 2),
+                "eye_closed_prob": round(core_pred.eye_closed_prob, 4) if core_pred else None,
+                "yawn_prob": round(core_pred.yawn_prob, 4) if core_pred else None,
+            }
+            if state.level == "ALERT_LEVEL_2_CRITICAL":
+                self.ring_buffer.capture_image(frame, event_meta, cooldown_sec=5.0)
+                self.ring_buffer.trigger_dump(metadata=event_meta)
+            elif state.level == "ALERT_LEVEL_1_WARNING":
+                self.ring_buffer.capture_image(frame, event_meta, cooldown_sec=5.0)
 
             now_ts = time.time()
             if state.level != "NORMAL" and (
@@ -575,20 +614,6 @@ class DMSWebController:
             if ok_enc:
                 self._publish_jpeg(enc.tobytes())
 
-            # Build top distraction probabilities
-            top_classes: List[Dict[str, Any]] = []
-            if last_dist is not None and last_dist.probs and self.distraction_engine is not None:
-                paired = list(zip(self.distraction_engine.classes, last_dist.probs))
-                paired.sort(key=lambda item: item[1], reverse=True)
-                for cls_name, prob in paired[:5]:
-                    top_classes.append(
-                        {
-                            "class_name": cls_name,
-                            "label_vi": DISTRACTION_LABELS_VI.get(cls_name, cls_name),
-                            "prob": round(float(prob), 4),
-                        }
-                    )
-
             state_dict = {
                 "timestamp": now_ts,
                 "camera_ok": True,
@@ -599,7 +624,6 @@ class DMSWebController:
                 "fps": round(fps_ema, 1),
                 "latency_ms": round(infer_ms, 1),
                 "backend_core": self.core_engine.backend,
-                "backend_distraction": self.distraction_engine.backend if self.distraction_engine else "OFF",
                 "face_detected": face is not None,
                 "face_score": round(float(face.score), 3) if face else 0.0,
                 "yaw": round(float(face.yaw), 1) if face else 0.0,
@@ -613,20 +637,25 @@ class DMSWebController:
                 "perclos": round(float(state.perclos), 4),
                 "consec_closed_sec": round(float(state.consec_closed_sec), 2),
                 "yawn_sec_in_window": round(float(state.yawn_sec_in_window), 2),
-                "distracted_sec": round(float(state.distracted_sec), 2),
-                "distraction": {
-                    "available": self.distraction_engine is not None,
-                    "enabled": dist_on,
-                    "class_index": last_dist.class_index if last_dist else 0,
-                    "class_name": last_dist.class_name if last_dist else "c0_safe_driving",
-                    "label_vi": DISTRACTION_LABELS_VI.get(
-                        last_dist.class_name if last_dist else "c0_safe_driving",
-                        last_dist.class_name if last_dist else "c0_safe_driving",
-                    ),
-                    "confidence": round(float(last_dist.confidence), 4) if last_dist else 0.0,
-                    "is_distracted": bool(last_dist.is_distracted) if last_dist else False,
-                    "top_classes": top_classes,
+                "no_face_sec": round(float(state.no_face_sec), 2),
+                "yaw_away_sec": round(float(state.yaw_away_sec), 2),
+                "webrtc_url": self.webrtc_url,
+                "gaze": {
+                    "gaze_x": self._last_gaze.gaze_x,
+                    "gaze_y": self._last_gaze.gaze_y,
+                    "looking_away": self._last_gaze.looking_away,
+                    "direction": self._last_gaze.direction,
+                    "backend": self._last_gaze.backend,
                 },
+                "driver": {
+                    "driver_id": self._last_driver_match.driver_id,
+                    "name": self._last_driver_match.name,
+                    "similarity": self._last_driver_match.similarity,
+                    "verified": self._last_driver_match.verified,
+                    "backend": self._last_driver_match.backend,
+                },
+                "safety_score": self.safety_scorer.snapshot(),
+                "stm32": stm32_snap,
                 "settings": settings_snap,
                 "alert_history": list(self._alert_history),
             }
@@ -642,10 +671,12 @@ def create_http_server(
     web_dir: Path,
     host: str = "127.0.0.1",
     port: int = 8080,
+    api_token: str = "",
 ) -> ThreadingHTTPServer:
     """Create a ThreadingHTTPServer bound to the given DMSWebController and static web directory."""
     web_root = web_dir.resolve()
     events_root = controller.events_dir.resolve()
+    expected_token = str(api_token or "").strip()
 
     class DMSRequestHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -654,11 +685,36 @@ def create_http_server(
             # Keep terminal output clean; skip noisy polling logs
             return
 
+        def _check_auth(self, query_str: str = "") -> bool:
+            if not expected_token:
+                return True
+            auth = self.headers.get("Authorization", "")
+            if auth == f"Bearer {expected_token}":
+                return True
+            if query_str:
+                tok_vals = parse_qs(query_str).get("token", [])
+                if tok_vals and tok_vals[0] == expected_token:
+                    return True
+            self._send_json({"error": "Unauthorized"}, status=HTTPStatus.UNAUTHORIZED)
+            return False
+
+        def _send_cors_headers(self) -> None:
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self._send_cors_headers()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
         def _send_bytes(self, body: bytes, content_type: str, status: int = HTTPStatus.OK) -> None:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self._send_cors_headers()
             self.end_headers()
             self.wfile.write(body)
 
@@ -681,6 +737,7 @@ def create_http_server(
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
             route = parsed.path
+            query = parsed.query
 
             try:
                 if route in ("/", "/index.html"):
@@ -693,14 +750,21 @@ def create_http_server(
                         return
                     self._serve_file(target)
                 elif route == "/api/state":
-                    self._send_json(controller.get_state())
+                    if self._check_auth(query):
+                        self._send_json(controller.get_state())
                 elif route == "/api/events":
-                    self._send_json({"events": controller.list_events()})
+                    if self._check_auth(query):
+                        self._send_json({"events": controller.list_events()})
+                elif route == "/api/safety-score":
+                    if self._check_auth(query):
+                        self._send_json(controller.safety_scorer.snapshot())
                 elif route.startswith("/events/"):
-                    fname = Path(route[len("/events/"):]).name
-                    self._serve_file(events_root / fname)
+                    if self._check_auth(query):
+                        fname = Path(route[len("/events/"):]).name
+                        self._serve_file(events_root / fname)
                 elif route == "/video_feed":
-                    self._stream_mjpeg()
+                    if self._check_auth(query):
+                        self._stream_mjpeg()
                 else:
                     self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
@@ -708,15 +772,23 @@ def create_http_server(
 
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
-            if parsed.path != "/api/control":
+            if parsed.path not in ("/api/control", "/api/driver/enroll"):
                 self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
+                return
+            if not self._check_auth():
                 return
             try:
                 length = int(self.headers.get("Content-Length", "0"))
                 raw = self.rfile.read(length) if length > 0 else b"{}"
                 payload = json.loads(raw.decode("utf-8"))
-                action = str(payload.get("action", ""))
-                res = controller.handle_control(action, payload)
+                if parsed.path == "/api/driver/enroll":
+                    res = controller.enroll_current_driver(
+                        str(payload.get("driver_id", "driver_01")),
+                        str(payload.get("name", "Tài xế chính")),
+                    )
+                else:
+                    action = str(payload.get("action", ""))
+                    res = controller.handle_control(action, payload)
                 self._send_json(res, status=HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
             except Exception as exc:
                 self._send_json({"ok": False, "message": str(exc)}, status=HTTPStatus.BAD_REQUEST)

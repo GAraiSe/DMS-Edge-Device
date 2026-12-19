@@ -1,0 +1,8 @@
+flowchart LR
+    PATH["model_path"] --> EXT{"Đuôi file?"}
+    EXT -->|".engine / .trt / .plan"| TRT_INIT["_TensorRTRunner\nNạp libcudart qua ctypes (Zero PyTorch)\nDeserialize engine -> cudaMalloc I/O\nTạo CUDA Stream"]
+    EXT -->|".onnx"| ORT_INIT["_OnnxRunner\nORT_ENABLE_ALL\nƯu tiên: TensorrtEP -> CUDAEP -> CPUEP"]
+    TRT_INIT --> TRT_RUN["infer(face_rgb)\ncudaMemcpyAsync (H2D)\ncontext.execute_async_v3(stream)\ncudaMemcpyAsync (D2H) + Synchronize"]
+    ORT_INIT --> ORT_RUN["session.run(output_names, feeds)"]
+    TRT_RUN & ORT_RUN --> POST["Softmax ổn định số học\neye_closed_prob = softmax(eye_logits)[1]\nyawn_prob = softmax(yawn_logits)[1]\ndrowsy_prob = softmax(drowsy_logits)[1]"]
+    POST --> OUT["CorePrediction"]

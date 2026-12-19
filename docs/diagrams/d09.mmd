@@ -1,0 +1,20 @@
+flowchart LR
+    subgraph HOST["PC / Jetson (STM32UartWorker)"]
+        MAP["temporal_to_stm32_payload()\nÁnh xạ state -> UNKNOWN/NORMAL/YAWN/\nDISTRACTED/DROWSY/SOS (closed>=5s)"]
+        ENC["encode_ai() — Type 0x10 (19 bytes)\nStruct: <IBBBHHhhhh\n(seq, state, level, flags, ear*1000,\nmar*1000, pitch*100, yaw*100, roll*100, dx)"]
+        WIRE_TX["Frame Wire v1:\nA5 5A | ver=0x01 | type | seq8 | len | payload | CRC16-CCITT"]
+        RETRY["Heartbeat: 0.5s\nACK Timeout: 0.3s (Max 2 retries)\nMCU Offline Timeout: 1.5s"]
+        PARSE["FrameParser\nĐồng bộ Magic A5 5A, Gap Timeout 250ms\nKiểm tra CRC-16/CCITT-FALSE (poly 0x1021)"]
+        DEC["decode_status() — Type 0x11 (10 bytes)\nStruct: <IBBBBBB\n(seq, ack, led, buzzer, servo_angle, oled, err)"]
+        MAP --> ENC --> WIRE_TX --> RETRY
+        PARSE --> DEC
+    end
+
+    subgraph MCU["STM32F103C8 (Blue Pill) / MockSTM32Worker"]
+        UART["UART 115200 8N1"]
+        ACT["Điều khiển ngoại vi:\nLED cảnh báo + Buzzer\nServo quay/gật + Màn hình OLED I2C"]
+        UART --> ACT --> UART
+    end
+
+    RETRY <-->|"TX 0x10 / RX 0x11"| UART
+    UART --> PARSE

@@ -14,7 +14,7 @@
   const faceBadge = $("faceBadge");
   const hudFaceScore = $("hudFaceScore");
   const hudClosedSec = $("hudClosedSec");
-  const hudDistSec = $("hudDistSec");
+  const videoFeed = $("videoFeed");
 
   const perclosArc = $("perclosArc");
   const perclosValue = $("perclosValue");
@@ -32,24 +32,15 @@
   const valPitch = $("valPitch");
   const valRoll = $("valRoll");
 
-  const distStatusBadge = $("distStatusBadge");
-  const distLabelVi = $("distLabelVi");
-  const distClassName = $("distClassName");
-  const distConf = $("distConf");
-  const distTopList = $("distTopList");
-
-  const chkDistraction = $("chkDistraction");
   const chkPoseAlert = $("chkPoseAlert");
   const chkAudio = $("chkAudio");
   const chkOverlay = $("chkOverlay");
 
   const rngEyeThresh = $("rngEyeThresh");
   const rngYawnThresh = $("rngYawnThresh");
-  const rngDistConf = $("rngDistConf");
   const rngPitchThresh = $("rngPitchThresh");
   const lblEyeThresh = $("lblEyeThresh");
   const lblYawnThresh = $("lblYawnThresh");
-  const lblDistConf = $("lblDistConf");
   const lblPitchThresh = $("lblPitchThresh");
 
   const eventsGrid = $("eventsGrid");
@@ -73,6 +64,54 @@
   let slidersDirtyUntil = 0;
   let toastTimer = null;
   let lastEventRefresh = 0;
+  let authPrompted = false;
+
+  // API Bearer Token support (URL ?token=... -> localStorage)
+  function getApiToken() {
+    const params = new URLSearchParams(window.location.search);
+    const urlTok = params.get("token");
+    if (urlTok) {
+      localStorage.setItem("dms_api_token", urlTok);
+      return urlTok;
+    }
+    return localStorage.getItem("dms_api_token") || "";
+  }
+
+  function authHeaders(extra = {}) {
+    const tok = getApiToken();
+    return tok ? { ...extra, Authorization: `Bearer ${tok}` } : { ...extra };
+  }
+
+  function withTokenUrl(url) {
+    if (!url) return "";
+    const tok = getApiToken();
+    if (!tok) return url;
+    const sep = url.includes("?") ? "&" : "?";
+    return `${url}${sep}token=${encodeURIComponent(tok)}`;
+  }
+
+  function refreshVideoSrc() {
+    if (videoFeed) {
+      videoFeed.src = withTokenUrl("/video_feed");
+    }
+  }
+
+  function handleUnauthorized() {
+    if (authPrompted) return;
+    authPrompted = true;
+    const entered = window.prompt("Server đang bật --api-token. Nhập API token để kết nối:");
+    if (entered && entered.trim()) {
+      localStorage.setItem("dms_api_token", entered.trim());
+      authPrompted = false;
+      refreshVideoSrc();
+      fetchEvents();
+    } else {
+      statusReason.textContent = "Thiếu API token (401 Unauthorized)";
+      liveDot.classList.add("offline");
+    }
+  }
+
+  refreshVideoSrc();
 
   function showToast(msg) {
     toastEl.textContent = msg;
@@ -85,9 +124,13 @@
     try {
       const res = await fetch("/api/control", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ action, ...extra }),
       });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return null;
+      }
       const data = await res.json();
       if (data.message) showToast(data.message);
       if (action === "snapshot") {
@@ -118,7 +161,6 @@
   });
 
   // Bind toggles
-  chkDistraction.addEventListener("change", () => sendControl("toggle_distraction"));
   chkPoseAlert.addEventListener("change", () => sendControl("toggle_pose_alert"));
   chkAudio.addEventListener("change", () => sendControl("toggle_audio"));
   chkOverlay.addEventListener("change", () => sendControl("toggle_overlay"));
@@ -137,7 +179,6 @@
 
   bindSlider(rngEyeThresh, lblEyeThresh, "eye_thresh", (v) => Number(v).toFixed(2));
   bindSlider(rngYawnThresh, lblYawnThresh, "yawn_thresh", (v) => Number(v).toFixed(2));
-  bindSlider(rngDistConf, lblDistConf, "distraction_conf", (v) => Number(v).toFixed(2));
   bindSlider(rngPitchThresh, lblPitchThresh, "pitch_thresh", (v) => `${Number(v).toFixed(0)}°`);
 
   // Keyboard shortcuts
@@ -146,14 +187,13 @@
     const k = e.key.toLowerCase();
     if (k === "c") sendControl("calibrate");
     else if (k === "r") sendControl("reset");
-    else if (k === "d") sendControl("toggle_distraction");
     else if (k === "escape") closeModal();
   });
 
   // Modal controls
   function openModal(ev) {
     modalTitle.textContent = `${ev.reason} — ${ev.time}`;
-    modalImg.src = ev.image_url || "";
+    modalImg.src = ev.image_url ? withTokenUrl(ev.image_url) : "";
     modalImg.style.display = ev.image_url ? "block" : "none";
     const metaPairs = [
       ["Mức cảnh báo", ev.level || "--"],
@@ -161,7 +201,6 @@
       ["Nhắm liên tục", ev.consec_closed_sec != null ? `${ev.consec_closed_sec}s` : "--"],
       ["Eye Prob", ev.eye_closed_prob != null ? `${(ev.eye_closed_prob * 100).toFixed(0)}%` : "--"],
       ["Yawn Prob", ev.yawn_prob != null ? `${(ev.yawn_prob * 100).toFixed(0)}%` : "--"],
-      ["Cabin", ev.distraction_vi || ev.distraction || "--"],
     ];
     modalMeta.innerHTML = metaPairs
       .map(([k, v]) => `<div class="modal-meta-item"><span>${k}</span><strong class="mono">${v}</strong></div>`)
@@ -294,7 +333,6 @@
     }
     hudFaceScore.textContent = Number(st.face_score || 0).toFixed(2);
     hudClosedSec.textContent = `${Number(st.consec_closed_sec || 0).toFixed(1)}s`;
-    hudDistSec.textContent = `${Number(st.distracted_sec || 0).toFixed(1)}s`;
 
     // PERCLOS Gauge
     const perclos = Math.min(1, Math.max(0, Number(st.perclos || 0)));
@@ -340,58 +378,8 @@
     poseDot.style.top = `${50 + ny * 38}%`;
     poseDot.style.background = pitch < (s.pitch_thresh ?? -25) ? "#ef4444" : "#38bdf8";
 
-    // Distraction
-    const dist = st.distraction || {};
-    if (!dist.available) {
-      distStatusBadge.textContent = "Không có model";
-      distStatusBadge.className = "badge badge-muted";
-      distLabelVi.textContent = "Chưa nạp model";
-      distClassName.textContent = "--";
-      distConf.textContent = "--";
-    } else if (!dist.enabled) {
-      distStatusBadge.textContent = "Đang tắt";
-      distStatusBadge.className = "badge badge-muted";
-      distLabelVi.textContent = "Nhánh Distraction đang tắt";
-      distClassName.textContent = "Nhấn D hoặc bật công tắc";
-      distConf.textContent = "--";
-      distTopList.innerHTML = "";
-    } else {
-      distLabelVi.textContent = dist.label_vi || "Lái xe an toàn";
-      distClassName.textContent = dist.class_name || "c0_safe_driving";
-      distConf.textContent = `${Math.round(Number(dist.confidence || 0) * 100)}%`;
-
-      if (dist.is_distracted) {
-        distStatusBadge.textContent = "Mất tập trung";
-        distStatusBadge.className = "badge badge-warn";
-      } else {
-        distStatusBadge.textContent = "An toàn";
-        distStatusBadge.className = "badge badge-ok";
-      }
-
-      const tops = dist.top_classes || [];
-      distTopList.innerHTML = tops
-        .map((c) => {
-          const p = Math.round(Number(c.prob || 0) * 100);
-          const cls = c.class_name === "c0_safe_driving" ? "top-safe" : p >= 35 ? "top-warn" : "";
-          return `
-            <div class="dist-row">
-              <div class="dist-row-head">
-                <span>${c.label_vi}</span>
-                <span class="mono">${p}%</span>
-              </div>
-              <div class="dist-row-track">
-                <div class="dist-row-fill ${cls}" style="width:${p}%"></div>
-              </div>
-            </div>
-          `;
-        })
-        .join("");
-    }
-
     // Sync controls
     if (s) {
-      chkDistraction.checked = Boolean(s.distraction_enabled);
-      chkDistraction.disabled = !s.distraction_available;
       chkPoseAlert.checked = Boolean(s.pose_alert_enabled);
       chkAudio.checked = Boolean(s.audio_enabled);
       chkOverlay.checked = Boolean(s.overlay_enabled);
@@ -404,10 +392,6 @@
         if (s.yawn_thresh != null) {
           rngYawnThresh.value = s.yawn_thresh;
           lblYawnThresh.textContent = Number(s.yawn_thresh).toFixed(2);
-        }
-        if (s.distraction_conf != null) {
-          rngDistConf.value = s.distraction_conf;
-          lblDistConf.textContent = Number(s.distraction_conf).toFixed(2);
         }
         if (s.pitch_thresh != null) {
           rngPitchThresh.value = s.pitch_thresh;
@@ -455,7 +439,11 @@
   async function fetchEvents() {
     lastEventRefresh = Date.now();
     try {
-      const res = await fetch("/api/events");
+      const res = await fetch("/api/events", { headers: authHeaders() });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
       const data = await res.json();
       const events = data.events || [];
       eventCountBadge.textContent = `${events.length} sự kiện`;
@@ -469,8 +457,9 @@
       events.forEach((ev) => {
         const card = document.createElement("div");
         card.className = "event-item";
+        const thumbUrl = ev.image_url ? withTokenUrl(ev.image_url) : "";
         card.innerHTML = `
-          ${ev.image_url ? `<img class="event-thumb" src="${ev.image_url}" alt="${ev.id}" loading="lazy" />` : '<div class="event-thumb"></div>'}
+          ${thumbUrl ? `<img class="event-thumb" src="${thumbUrl}" alt="${ev.id}" loading="lazy" />` : '<div class="event-thumb"></div>'}
           <div class="event-info">
             <div class="event-reason" title="${ev.reason}">${ev.reason}</div>
             <div class="event-time mono">${ev.time}</div>
@@ -486,8 +475,10 @@
 
   async function pollState() {
     try {
-      const res = await fetch("/api/state", { cache: "no-store" });
-      if (res.ok) {
+      const res = await fetch("/api/state", { cache: "no-store", headers: authHeaders() });
+      if (res.status === 401) {
+        handleUnauthorized();
+      } else if (res.ok) {
         const data = await res.json();
         updateUI(data);
       }

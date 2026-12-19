@@ -1,0 +1,25 @@
+flowchart TB
+    subgraph CTRL["DMSWebController (Background Pipeline Thread)"]
+        LOOP["Vòng lặp chính:\nCamera -> FaceStage -> DMSCoreEngine -> Gaze/FaceID\n-> EMA (eye, yawn) -> TemporalEngine -> Scorer\n-> RingBuffer & AlertManager & STM32"]
+        OVERLAY["_draw_adas_overlay()\nKhung góc ADAS + 5 landmarks -> Nén JPEG\nNotify Condition _frame_cond"]
+        STATE["_latest_state (Mutex _state_lock)\nJSON Telemetry + alert_history + settings"]
+        LOOP --> OVERLAY
+        LOOP --> STATE
+    end
+
+    subgraph HTTP["ThreadingHTTPServer (host:port)"]
+        CORS["do_OPTIONS() -> 204 No Content\nAccess-Control-Allow-Origin: *\nMethods: GET, POST, OPTIONS\nHeaders: Authorization, Content-Type"]
+        AUTH["_check_auth(query)\nHỗ trợ: Authorization: Bearer <token>\nhoặc ?token=<token> (nếu bật --api-token)"]
+        GET_API["GET Endpoints:\n/ & /static/* (Web SPA)\n/api/state | /api/events | /api/safety-score\n/events/<file> (.jpg/.mp4/.json)\n/video_feed (MJPEG multipart/x-mixed-replace)"]
+        POST_API["POST Endpoints:\n/api/control (thresholds, audio, calibrate, reset, capture)\n/api/driver/enroll (đăng ký Face ID)"]
+        AUTH --> GET_API & POST_API
+    end
+
+    subgraph CLIENT["Client (Trình duyệt / Companion App)"]
+        SPA["web/index.html + web/app.js\nPolling /api/state, nhận token qua ?token= / localStorage\n401 prompt + Auto refreshVideoSrc()\nHiển thị MJPEG hoặc WebRTC (WHEP)"]
+    end
+
+    OVERLAY --> GET_API
+    STATE --> GET_API
+    POST_API -->|"Cập nhật runtime"| CTRL
+    HTTP <--> SPA

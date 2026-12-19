@@ -1,0 +1,33 @@
+flowchart LR
+    subgraph WIN["Môi trường PC / Windows"]
+        W_APP["web_app.py (Web UI) hoặc main.py (OpenCV HUD)"]
+        W_CAM["DirectShow (CAP_DSHOW)"]
+        W_ORT["ONNXRuntime (CUDA / CPU)"]
+        W_VID["VideoWriter: mp4v"]
+        W_SND["winsound.Beep (Daemon Thread)"]
+        W_CAM --> W_APP --> W_ORT
+        W_APP --> W_VID & W_SND
+    end
+
+    subgraph LIN["Môi trường Linux / NVIDIA Jetson"]
+        L_APP["web_app.py / main.py"]
+        L_CAM["V4L2 hoặc CSI GStreamer (nvarguscamerasrc)"]
+        L_TRT["TensorRT FP16/INT8 (libcudart ctypes)\nhoặc ONNXRuntime (TensorrtEP/CUDAEP)"]
+        L_VID["VideoWriter: avc1 / H264 -> mp4v"]
+        L_SND["PulseAudio (paplay)"]
+        MTX["MediaMTX (deploy/mediamtx.yml)\nRTSP :8554 -> WebRTC WHEP :8889 (UDP :8189)\nmaxReaders: 2"]
+        L_CAM --> L_APP --> L_TRT
+        L_APP --> L_VID & L_SND
+        L_APP -.->|"RTSP Publish"| MTX
+    end
+
+    subgraph HW["Thiết bị Ngoại vi & Client LAN"]
+        MCU_HW["STM32F103C8 (COM / /dev/ttyUSB0)\n115200 8N1"]
+        BROWSER["Trình duyệt PC / Tablet / Android\nHTTP :8080 (Bearer / ?token=) + WebRTC :8889"]
+    end
+
+    W_APP <-->|"UART v1"| MCU_HW
+    L_APP <-->|"UART v1"| MCU_HW
+    W_APP <-->|"HTTP / MJPEG"| BROWSER
+    L_APP <-->|"HTTP / MJPEG"| BROWSER
+    MTX -.->|"WebRTC <300ms"| BROWSER

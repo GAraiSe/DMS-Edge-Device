@@ -1,16 +1,22 @@
-# Virtual environments
+# Python artifacts & local virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
 HTN/
 .venv/
 venv/
 
-# Python caches
-__pycache__/
-*.py[cod]
-*.egg-info/
-
-# Runtime outputs & device-specific TensorRT engines
+# Runtime event clips & snapshots (avoid bloating Git & leaking driver faces)
 events/
+
+# Compiled TensorRT engines (device-specific)
 *.engine
 *.trt
 *.plan
-*.log
+
+# OS / IDE clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

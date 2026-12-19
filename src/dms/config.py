@@ -2,8 +2,12 @@
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
+import numpy as np
 import yaml
+
+IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
 
 @dataclass
@@ -31,17 +35,25 @@ class DMSConfig:
     perclos_critical_threshold: float = 0.20
     consec_closed_sec_critical: float = 1.5
     head_drop_pitch_deg: float = -25.0
-    eye_closed_prob_threshold: float = 0.65
-    yawn_prob_threshold: float = 0.70
+    yaw_distraction_deg: float = 35.0
+    yaw_distraction_sec_warning: float = 3.0
+    yaw_distraction_sec_critical: float = 5.0
+    no_face_sec_warning: float = 5.0
+    no_face_sec_critical: float = 10.0
+    occlusion_luma_std_threshold: float = 18.0
+    eye_closed_prob_threshold: float = 0.45
+    yawn_prob_threshold: float = 0.50
+    drowsy_prob_threshold: float = 0.70
     yawn_sec_warning: float = 4.0
     distraction_fps: float = 4.0
-    distraction_conf_threshold: float = 0.75
+    distraction_conf_threshold: float = 0.40
     distraction_sec_warning: float = 3.0
-    enable_pose_alert: bool = False  # Bật True khi dùng --enable-pose-alert (5-landmark pitch)
+    enable_pose_alert: bool = True  # Bật mặc định cảnh báo gục đầu & quay đầu (DMS-02)
 
     # Ring buffer & alerts
     ring_buffer_frames: int = 150
     events_dir: str = "./events"
+    max_events_storage_mb: float = 500.0
     alert_cooldown_sec: float = 5.0
     precision: str = "fp16"
 
@@ -90,6 +102,15 @@ def load_config(yaml_path: Optional[str] = None) -> DMSConfig:
     cfg.head_drop_pitch_deg = float(
         temporal.get("head_drop_pitch_deg", cfg.head_drop_pitch_deg)
     )
+    cfg.eye_closed_prob_threshold = float(
+        temporal.get("eye_closed_prob_threshold", cfg.eye_closed_prob_threshold)
+    )
+    cfg.yawn_prob_threshold = float(
+        temporal.get("yawn_prob_threshold", cfg.yawn_prob_threshold)
+    )
+    cfg.distraction_conf_threshold = float(
+        temporal.get("distraction_conf_threshold", cfg.distraction_conf_threshold)
+    )
 
     cfg.precision = str(jetson.get("precision", cfg.precision))
     cfg.ring_buffer_frames = int(jetson.get("ring_buffer_frames", cfg.ring_buffer_frames))
@@ -102,3 +123,80 @@ def load_config(yaml_path: Optional[str] = None) -> DMSConfig:
             cfg.yunet_path = str(export_candidate)
 
     return cfg
+
+
+def resolve_config_path(base_dir: Path, cfg_arg: Optional[str]) -> Optional[str]:
+    """Resolve config file path relative to project root if needed."""
+    if not cfg_arg:
+        return None
+    p = Path(cfg_arg)
+    if p.exists():
+        return str(p)
+    cand = (base_dir / p).resolve()
+    return str(cand) if cand.exists() else cfg_arg
+
+
+def resolve_model_path(
+    base_dir: Path,
+    candidates: Tuple[str, ...],
+    explicit_or_fallback: Optional[str] = None,
+) -> Optional[str]:
+    """Resolve an explicit model path, or pick the first matching artifact in models/."""
+    if explicit_or_fallback:
+        p = Path(explicit_or_fallback)
+        if p.exists():
+            return str(p)
+        rel = (base_dir / p).resolve()
+        if rel.exists():
+            return str(rel)
+    models_dir = base_dir / "models"
+    for name in candidates:
+        cand = models_dir / name
+        if cand.exists():
+            return str(cand)
+    return None
+
+
+def resolve_default_models(
+    base_dir: Path,
+    cfg: DMSConfig,
+    yunet_arg: Optional[str] = None,
+    core_arg: Optional[str] = None,
+    distraction_arg: Optional[str] = None,
+    labels_arg: Optional[str] = None,
+    disable_distraction: bool = False,
+) -> Dict[str, Optional[str]]:
+    """Single source of truth for resolving YuNet, Core, Distraction, and Labels paths."""
+    yunet = resolve_model_path(
+        base_dir, ("face_detection_yunet_2023mar.onnx",), yunet_arg
+    ) or resolve_model_path(base_dir, ("face_detection_yunet_2023mar.onnx",), cfg.yunet_path)
+
+    core = resolve_model_path(
+        base_dir,
+        ("dms_multitask_fp16.engine", "dms_multitask_int8.engine", "dms_multitask_static.onnx"),
+        core_arg,
+    ) or resolve_model_path(
+        base_dir,
+        ("dms_multitask_fp16.engine", "dms_multitask_int8.engine", "dms_multitask_static.onnx"),
+        cfg.core_model_path,
+    )
+
+    distraction = None
+    if not disable_distraction:
+        distraction = resolve_model_path(
+            base_dir,
+            ("dms_distraction_fp16.engine", "dms_distraction_static.onnx"),
+            distraction_arg or cfg.distraction_model_path,
+        )
+
+    labels = resolve_model_path(
+        base_dir,
+        ("distraction_labels.json",),
+        labels_arg or cfg.distraction_labels_path,
+    )
+    return {
+        "yunet": yunet,
+        "core": core,
+        "distraction": distraction,
+        "labels": labels,
+    }

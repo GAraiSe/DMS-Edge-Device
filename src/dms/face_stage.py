@@ -6,8 +6,7 @@ from typing import Optional, Tuple
 import cv2
 import numpy as np
 
-IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
-IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+from .config import IMAGENET_MEAN, IMAGENET_STD
 
 
 @dataclass
@@ -101,6 +100,8 @@ class FaceStage:
         self._last_score: float = 0.0
         self._pitch_baseline: Optional[float] = None
         self._pitch_calib_samples: list = []
+        self._yaw_baseline: Optional[float] = None
+        self._yaw_calib_samples: list = []
 
     def reset(self) -> None:
         self._frame_idx = 0
@@ -108,14 +109,24 @@ class FaceStage:
         self._last_landmarks = None
         self._last_score = 0.0
 
-    def calibrate_neutral_pitch(self, current_raw_pitch: Optional[float] = None) -> None:
-        """Reset or lock current upright head pitch as 0-degree neutral baseline."""
+    def calibrate_neutral_pitch(
+        self,
+        current_raw_pitch: Optional[float] = None,
+        current_raw_yaw: Optional[float] = None,
+    ) -> None:
+        """Reset or lock current upright head pitch/yaw as 0-degree neutral baseline."""
         if current_raw_pitch is not None:
             self._pitch_baseline = float(current_raw_pitch)
             self._pitch_calib_samples.clear()
         else:
             self._pitch_baseline = None
             self._pitch_calib_samples.clear()
+        if current_raw_yaw is not None:
+            self._yaw_baseline = float(current_raw_yaw)
+            self._yaw_calib_samples.clear()
+        else:
+            self._yaw_baseline = None
+            self._yaw_calib_samples.clear()
 
     def _run_yunet(self, frame_bgr: np.ndarray) -> Tuple[Optional[Tuple[float, float, float, float]], Optional[np.ndarray], float]:
         h, w = frame_bgr.shape[:2]
@@ -215,12 +226,17 @@ class FaceStage:
 
         aligned = self._align_and_crop(frame_bgr, bbox, lm)
         tensor = self.preprocess_bgr(aligned)
-        yaw, raw_pitch, roll = estimate_head_pose_from_landmarks(lm)
+        raw_yaw, raw_pitch, roll = estimate_head_pose_from_landmarks(lm)
         if self._pitch_baseline is None:
             self._pitch_calib_samples.append(raw_pitch)
             if len(self._pitch_calib_samples) >= 15:
                 self._pitch_baseline = float(np.median(self._pitch_calib_samples))
+        if self._yaw_baseline is None:
+            self._yaw_calib_samples.append(raw_yaw)
+            if len(self._yaw_calib_samples) >= 15:
+                self._yaw_baseline = float(np.median(self._yaw_calib_samples))
         pitch = raw_pitch - (self._pitch_baseline if self._pitch_baseline is not None else 0.0)
+        yaw = raw_yaw - (self._yaw_baseline if self._yaw_baseline is not None else 0.0)
         ix, iy, iw, ih = [int(round(v)) for v in bbox]
         return FaceResult(
             bbox=(ix, iy, iw, ih),

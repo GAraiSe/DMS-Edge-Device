@@ -1,0 +1,8 @@
+flowchart LR
+    PUSH["push(frame_bgr)\nNén JPEG Q=80 -> RAM deque(maxlen=150)\n(~10s ở 15 FPS, Mutex _lock)"] --> EVT{"Loại sự kiện?"}
+    EVT -->|"CRITICAL -> trigger_dump()"| CD1{"Hết cooldown 10s?"}
+    CD1 -->|"Yes"| POOL["ThreadPoolExecutor (max_workers=2)\nĐặt tên: dms_event_YYYYMMDD_HHMMSS_mmm"]
+    POOL --> WRITE["Ghi đồng thời 3 file cùng stem:\n1. .jpg (frame cuối)\n2. .mp4 (Win: mp4v | Linux: avc1->H264->mp4v)\n3. .json (metadata + num_frames + clip_path)"]
+    EVT -->|"WARNING -> capture_image()"| CD2{"Hết cooldown 5s?"}
+    CD2 -->|"Yes"| SNAP["Đặt tên: dms_capture_YYYYMMDD_HHMMSS_mmm\nGhi .jpg + .json (Unicode-safe write_bytes)"]
+    WRITE & SNAP --> QUOTA["_enforce_storage_quota() (_quota_lock)\nGom nhóm file theo stem\nNếu tổng > 500MB: xóa nguyên nhóm cũ nhất (min mtime)\n-> Không để lại file mồ côi .json/.jpg"]

@@ -1,0 +1,40 @@
+flowchart TB
+    subgraph DATA["Chuẩn bị Dữ liệu (NB01 / NB01b)"]
+        HF["Hugging Face Datasets\nRGB Drowsy + Yawn + Hard Negatives + Eye-State"]
+        YN_DATA["YuNet 320x320 + Eye-Line Roll Align\nmargin=0.18 -> Crop 112x112 JPEG"]
+        MAN["Manifest CSV (Train / Val / Test)\nfilepath, source, eye, yawn, drowsy, pose"]
+        HF --> YN_DATA --> MAN
+    end
+
+    subgraph TRAIN["Huấn luyện Multi-Task (NB02)"]
+        BB["Backbone: mobilenetv4_conv_small.e2400_r224_in1k\nGlobal Avg Pool -> feat_dim = 1280"]
+        DROP["Dropout (p=0.2)"]
+        H1["eye_logits: Linear(1280, 2)"]
+        H2["yawn_logits: Linear(1280, 2)"]
+        H3["drowsy_logits: Linear(1280, 2)"]
+        H4["pose_3d: Linear(1280, 3)"]
+        LOSS["MaskedFocalLoss (gamma=2.0, ignore_index=-1)\nL = w_drowsy*L_d + w_eye*L_e + w_yawn*L_y + w_pose*L_p"]
+        MAN --> BB --> DROP
+        DROP --> H1 & H2 & H3 & H4
+        H1 & H2 & H3 & H4 --> LOSS
+    end
+
+    subgraph EXPORT["Đóng gói & Tối ưu hóa (NB03)"]
+        CKPT["dms_student_fp32_best.pt"]
+        ONNX["torch.onnx.export (Opset 17, dynamo=False)\nStatic Shape: face_rgb (1,3,112,112)\ndms_multitask_static.onnx"]
+        TRT["TensorRT trtexec (Jetson / GPU)\ndms_multitask_fp16.engine / int8.engine"]
+        LITERT["onnx2tf + 200-image Calibration\nTFLite / LiteRT FP16 & INT8 per-channel"]
+        LOSS --> CKPT --> ONNX
+        ONNX --> TRT
+        ONNX --> LITERT
+    end
+
+    classDef data fill:#E3F2FD,stroke:#1565C0,stroke-width:2px,color:#0D47A1
+    classDef train fill:#FFF3E0,stroke:#EF6C00,stroke-width:2px,color:#E65100
+    classDef exp fill:#E8F5E9,stroke:#2E7D32,stroke-width:2px,color:#1B5E20
+    class HF,YN_DATA,MAN data
+    class BB,DROP,H1,H2,H3,H4,LOSS train
+    class CKPT,ONNX,TRT,LITERT exp
+    style DATA fill:#F5FAFF,stroke:#1565C0,stroke-dasharray: 5 5
+    style TRAIN fill:#FFFAF2,stroke:#EF6C00,stroke-dasharray: 5 5
+    style EXPORT fill:#F4FBF5,stroke:#2E7D32,stroke-dasharray: 5 5

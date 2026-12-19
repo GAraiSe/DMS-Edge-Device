@@ -33,6 +33,9 @@ temporal_engine:
   perclos_critical_threshold: 0.20
   consec_closed_sec_critical: 1.5
   head_drop_pitch_deg: -25.0
+  eye_closed_prob_threshold: 0.45
+  yawn_prob_threshold: 0.50
+  distraction_conf_threshold: 0.40
 
 deploy:
   jetson:

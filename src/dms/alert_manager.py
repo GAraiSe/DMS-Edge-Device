@@ -73,11 +73,12 @@ class AlertManager:
         fps: float,
         latency_ms: float,
         distraction: Optional[DistractionPrediction] = None,
+        stm32_status: Optional[dict] = None,
     ) -> np.ndarray:
         vis = frame_bgr.copy()
         color = COLOR_MAP.get(state.level, (200, 200, 200))
 
-        # Vẽ khung mặt & 5 landmarks
+        # Vẽ khung mặt & 5 landmarks YuNet
         if face is not None:
             x, y, w, h = face.bbox
             cv2.rectangle(vis, (x, y), (x + w, y + h), color, 2)
@@ -85,8 +86,9 @@ class AlertManager:
                 cv2.circle(vis, (int(lx), int(ly)), 2, (255, 220, 0), -1)
 
         # Thanh banner trạng thái trên cùng
+        banner_h = 92 if stm32_status is not None else 74
         overlay = vis.copy()
-        cv2.rectangle(overlay, (0, 0), (vis.shape[1], 74), (20, 20, 20), -1)
+        cv2.rectangle(overlay, (0, 0), (vis.shape[1], banner_h), (20, 20, 20), -1)
         cv2.addWeighted(overlay, 0.65, vis, 0.35, 0, vis)
 
         cv2.putText(
@@ -94,14 +96,14 @@ class AlertManager:
             f"DMS: {state.level} | {state.reason}",
             (12, 26),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.62,
+            0.58,
             color,
             2,
             cv2.LINE_AA,
         )
 
         metrics_line = (
-            f"FPS: {fps:.1f} | Core: {latency_ms:.1f}ms | "
+            f"FPS: {fps:.1f} | Lat: {latency_ms:.1f}ms | "
             f"PERCLOS: {state.perclos*100:.1f}% | Closed: {state.consec_closed_sec:.1f}s"
         )
         cv2.putText(
@@ -121,16 +123,40 @@ class AlertManager:
                 f"Yawn: {core.yawn_prob:.2f} | Drowsy: {core.drowsy_prob:.2f}"
             )
             if face is not None:
-                prob_line += f" | Pitch: {face.pitch:+.0f}deg"
+                prob_line += f" | P:{face.pitch:+.0f} Y:{face.yaw:+.0f}"
             if distraction is not None:
-                prob_line += f" | Cabin: {distraction.class_name} ({distraction.confidence:.2f})"
+                prob_line += f" | Dist:{distraction.class_name}({distraction.confidence:.2f})"
             cv2.putText(
                 vis,
                 prob_line,
                 (12, 69),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.44,
+                0.42,
                 (200, 230, 255),
+                1,
+                cv2.LINE_AA,
+            )
+
+        if stm32_status is not None:
+            if stm32_status.get("connected"):
+                tag = "MOCK" if stm32_status.get("mock") else "UART"
+                mcu_line = (
+                    f"STM32 [{tag}]: OK | LED:{int(bool(stm32_status.get('led')))} "
+                    f"BUZZ:{int(bool(stm32_status.get('buzzer')))} "
+                    f"SERVO:{stm32_status.get('servo_angle', '-')}deg "
+                    f"OLED:{stm32_status.get('oled_status', '?')}"
+                )
+                mcu_col = (120, 255, 160)
+            else:
+                mcu_line = "STM32 [UART]: DISCONNECTED (dang cho ket noi...)"
+                mcu_col = (0, 180, 255)
+            cv2.putText(
+                vis,
+                mcu_line,
+                (12, 86),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.44,
+                mcu_col,
                 1,
                 cv2.LINE_AA,
             )

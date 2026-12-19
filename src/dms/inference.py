@@ -7,8 +7,7 @@ import json
 import cv2
 import numpy as np
 
-IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
-IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+from .config import IMAGENET_MEAN, IMAGENET_STD
 
 
 def _softmax(logits: np.ndarray) -> np.ndarray:
@@ -51,8 +50,11 @@ class _OnnxRunner(_BaseRunner):
 
         avail = ort.get_available_providers()
         providers = []
-        if prefer_cuda and "CUDAExecutionProvider" in avail:
-            providers.append("CUDAExecutionProvider")
+        if prefer_cuda:
+            if "TensorrtExecutionProvider" in avail:
+                providers.append("TensorrtExecutionProvider")
+            if "CUDAExecutionProvider" in avail:
+                providers.append("CUDAExecutionProvider")
         providers.append("CPUExecutionProvider")
 
         opts = ort.SessionOptions()
@@ -67,18 +69,123 @@ class _OnnxRunner(_BaseRunner):
         return dict(zip(self.output_names, outs))
 
 
+class _CudaRuntime:
+    """Zero-dependency ctypes wrapper around libcudart (replaces heavy PyTorch on Jetson, DMS-07)."""
+
+    MEMCPY_HOST_TO_DEVICE = 1
+    MEMCPY_DEVICE_TO_HOST = 2
+
+    def __init__(self) -> None:
+        import ctypes
+        import ctypes.util
+        import sys
+
+        self._ctypes = ctypes
+        candidates = []
+        if sys.platform == "win32":
+            candidates.extend(["cudart64_12.dll", "cudart64_110.dll", "cudart.dll"])
+        else:
+            candidates.extend([
+                "libcudart.so",
+                "libcudart.so.12",
+                "libcudart.so.11.0",
+                "/usr/local/cuda/lib64/libcudart.so",
+            ])
+        found = ctypes.util.find_library("cudart")
+        if found:
+            candidates.insert(0, found)
+
+        lib = None
+        last_err = None
+        for name in candidates:
+            try:
+                lib = ctypes.CDLL(name)
+                break
+            except OSError as exc:
+                last_err = exc
+        if lib is None:
+            raise RuntimeError(
+                f"Không nạp được thư viện CUDA Runtime (libcudart): {last_err}. "
+                "Kiểm tra CUDA/JetPack trên thiết bị."
+            )
+
+        c_void_p = ctypes.c_void_p
+        c_size_t = ctypes.c_size_t
+        c_int = ctypes.c_int
+
+        lib.cudaMalloc.argtypes = [ctypes.POINTER(c_void_p), c_size_t]
+        lib.cudaMalloc.restype = c_int
+        lib.cudaFree.argtypes = [c_void_p]
+        lib.cudaFree.restype = c_int
+        lib.cudaStreamCreate.argtypes = [ctypes.POINTER(c_void_p)]
+        lib.cudaStreamCreate.restype = c_int
+        lib.cudaStreamDestroy.argtypes = [c_void_p]
+        lib.cudaStreamDestroy.restype = c_int
+        lib.cudaStreamSynchronize.argtypes = [c_void_p]
+        lib.cudaStreamSynchronize.restype = c_int
+        lib.cudaMemcpyAsync.argtypes = [c_void_p, c_void_p, c_size_t, c_int, c_void_p]
+        lib.cudaMemcpyAsync.restype = c_int
+        self._lib = lib
+
+    @staticmethod
+    def _check(code: int, op: str) -> None:
+        if code != 0:
+            raise RuntimeError(f"CUDA Runtime error {code} during {op}")
+
+    def malloc(self, nbytes: int) -> int:
+        ptr = self._ctypes.c_void_p()
+        self._check(self._lib.cudaMalloc(self._ctypes.byref(ptr), int(nbytes)), "cudaMalloc")
+        return int(ptr.value)
+
+    def free(self, ptr: int) -> None:
+        if ptr:
+            self._lib.cudaFree(self._ctypes.c_void_p(ptr))
+
+    def stream_create(self) -> int:
+        stream = self._ctypes.c_void_p()
+        self._check(self._lib.cudaStreamCreate(self._ctypes.byref(stream)), "cudaStreamCreate")
+        return int(stream.value)
+
+    def stream_destroy(self, stream: int) -> None:
+        if stream:
+            self._lib.cudaStreamDestroy(self._ctypes.c_void_p(stream))
+
+    def stream_synchronize(self, stream: int) -> None:
+        self._check(self._lib.cudaStreamSynchronize(self._ctypes.c_void_p(stream)), "cudaStreamSynchronize")
+
+    def memcpy_htod_async(self, dst_ptr: int, host_arr: np.ndarray, stream: int) -> None:
+        self._check(
+            self._lib.cudaMemcpyAsync(
+                self._ctypes.c_void_p(dst_ptr),
+                self._ctypes.c_void_p(host_arr.ctypes.data),
+                int(host_arr.nbytes),
+                self.MEMCPY_HOST_TO_DEVICE,
+                self._ctypes.c_void_p(stream),
+            ),
+            "cudaMemcpyAsync(H2D)",
+        )
+
+    def memcpy_dtoh_async(self, host_arr: np.ndarray, src_ptr: int, stream: int) -> None:
+        self._check(
+            self._lib.cudaMemcpyAsync(
+                self._ctypes.c_void_p(host_arr.ctypes.data),
+                self._ctypes.c_void_p(src_ptr),
+                int(host_arr.nbytes),
+                self.MEMCPY_DEVICE_TO_HOST,
+                self._ctypes.c_void_p(stream),
+            ),
+            "cudaMemcpyAsync(D2H)",
+        )
+
+
 class _TensorRTRunner(_BaseRunner):
-    """TensorRT 10.x runner using PyTorch CUDA tensors (no pycuda compilation needed on JetPack 6.2+)."""
+    """Lightweight TensorRT 10.x runner using libcudart via ctypes (no PyTorch or pycuda needed, DMS-07)."""
 
     def __init__(self, engine_path: str):
         import tensorrt as trt
-        import torch
-
-        if not torch.cuda.is_available():
-            raise RuntimeError("TensorRT .engine yêu cầu CUDA GPU (Jetson).")
 
         self.trt = trt
-        self.torch = torch
+        self.cudart = _CudaRuntime()
         self.logger = trt.Logger(trt.Logger.WARNING)
         self.runtime = trt.Runtime(self.logger)
 
@@ -88,38 +195,74 @@ class _TensorRTRunner(_BaseRunner):
             raise RuntimeError(f"Không nạp được TensorRT engine: {engine_path}")
 
         self.context = self.engine.create_execution_context()
-        self.stream = torch.cuda.Stream()
+        self.stream: int = self.cudart.stream_create()
         self.input_names: List[str] = []
         self.output_names: List[str] = []
-        self.buffers: Dict[str, "torch.Tensor"] = {}
+        self.device_ptrs: Dict[str, int] = {}
+        self.host_outputs: Dict[str, np.ndarray] = {}
+        self.dtypes: Dict[str, np.dtype] = {}
 
-        for i in range(self.engine.num_io_tensors):
-            name = self.engine.get_tensor_name(i)
-            mode = self.engine.get_tensor_mode(name)
-            shape = tuple(self.engine.get_tensor_shape(name))
-            dtype = trt.nptype(self.engine.get_tensor_dtype(name))
-            torch_dtype = torch.from_numpy(np.empty((), dtype=dtype)).dtype
-            buf = torch.empty(shape, dtype=torch_dtype, device="cuda")
-            self.buffers[name] = buf
-            self.context.set_tensor_address(name, int(buf.data_ptr()))
-            if mode == trt.TensorIOMode.INPUT:
-                self.input_names.append(name)
-            else:
-                self.output_names.append(name)
+        try:
+            for i in range(self.engine.num_io_tensors):
+                name = self.engine.get_tensor_name(i)
+                mode = self.engine.get_tensor_mode(name)
+                shape = tuple(self.engine.get_tensor_shape(name))
+                if any(dim < 0 for dim in shape):
+                    raise RuntimeError(
+                        f"TensorRT engine có dynamic shape chưa được cố định ({name}: {shape}). "
+                        "Hãy export ONNX/engine với static shape."
+                    )
+                dtype = np.dtype(trt.nptype(self.engine.get_tensor_dtype(name)))
+                nbytes = int(np.prod(shape)) * int(dtype.itemsize)
+                dev_ptr = self.cudart.malloc(max(1, nbytes))
+                self.device_ptrs[name] = dev_ptr
+                self.dtypes[name] = dtype
+                self.context.set_tensor_address(name, dev_ptr)
+                if mode == trt.TensorIOMode.INPUT:
+                    self.input_names.append(name)
+                else:
+                    self.output_names.append(name)
+                    self.host_outputs[name] = np.empty(shape, dtype=dtype)
+        except Exception:
+            self.close()
+            raise
 
-        self.backend_name = "TensorRT"
+        self.backend_name = "TensorRT(cudart)"
 
     def infer(self, feeds: Dict[str, np.ndarray]) -> Dict[str, np.ndarray]:
-        torch = self.torch
-        with torch.cuda.stream(self.stream):
-            for name in self.input_names:
-                arr = np.ascontiguousarray(feeds[name])
-                self.buffers[name].copy_(torch.from_numpy(arr), non_blocking=True)
-            ok = self.context.execute_async_v3(stream_handle=int(self.stream.cuda_stream))
-            if not ok:
-                raise RuntimeError("TensorRT execute_async_v3 failed!")
-        self.stream.synchronize()
-        return {name: self.buffers[name].detach().cpu().numpy() for name in self.output_names}
+        for name in self.input_names:
+            arr = np.ascontiguousarray(feeds[name], dtype=self.dtypes[name])
+            self.cudart.memcpy_htod_async(self.device_ptrs[name], arr, self.stream)
+
+        ok = self.context.execute_async_v3(stream_handle=self.stream)
+        if not ok:
+            raise RuntimeError("TensorRT execute_async_v3 failed!")
+
+        for name in self.output_names:
+            self.cudart.memcpy_dtoh_async(self.host_outputs[name], self.device_ptrs[name], self.stream)
+
+        self.cudart.stream_synchronize(self.stream)
+        return {name: self.host_outputs[name].copy() for name in self.output_names}
+
+    def close(self) -> None:
+        for ptr in self.device_ptrs.values():
+            try:
+                self.cudart.free(ptr)
+            except Exception:
+                pass
+        self.device_ptrs.clear()
+        if getattr(self, "stream", 0):
+            try:
+                self.cudart.stream_destroy(self.stream)
+            except Exception:
+                pass
+            self.stream = 0
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 def _create_runner(model_path: str, prefer_cuda: bool = True) -> _BaseRunner:

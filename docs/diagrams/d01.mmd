@@ -1,0 +1,65 @@
+flowchart LR
+    classDef input fill:#E3F2FD,stroke:#1565C0,stroke-width:2px,color:#0D47A1
+    classDef vision fill:#E8F5E9,stroke:#2E7D32,stroke-width:2px,color:#1B5E20
+    classDef ai fill:#FFF3E0,stroke:#EF6C00,stroke-width:2px,color:#E65100
+    classDef logic fill:#F3E5F5,stroke:#7B1FA2,stroke-width:2px,color:#4A148C
+    classDef out fill:#FFEBEE,stroke:#C62828,stroke-width:2px,color:#B71C1C
+    classDef hw fill:#ECEFF1,stroke:#455A64,stroke-width:2px,color:#263238
+
+    CAM(["<b>LatestFrameCamera</b><br/>USB / V4L2 / DShow / CSI / File<br/><i>Zero-lag: luôn lấy frame mới nhất</i>"]):::input
+
+    subgraph S1["TẦNG 1 — TIỀN XỬ LÝ"]
+        OCC["<b>Occlusion Check</b><br/>Luma Std 64x48 &lt; 18.0"]:::vision
+        FACE["<b>FaceStage</b><br/>YuNet 320x320 + Tracking N=3<br/>Align 5-landmark → 112x112<br/>Head Pose (Yaw/Pitch/Roll)"]:::vision
+    end
+
+    subgraph S2["TẦNG 2 — SUY LUẬN AI"]
+        CORE["<b>DMSCoreEngine</b><br/>MobileNetV4-Conv-Small<br/>ONNXRuntime / TensorRT<br/>→ eye · yawn · drowsy"]:::ai
+        GAZE["<b>EyeGazeEstimator</b><br/>Iris Centroid / ONNX<br/>→ looking_away"]:::ai
+        FID["<b>DriverFaceID</b><br/>MobileFaceNet 128D<br/>→ verified driver"]:::ai
+    end
+
+    subgraph S3["TẦNG 3 — HỢP NHẤT THỜI GIAN"]
+        TEMP["<b>PERCLOSTemporalEngine</b><br/>Cửa sổ trượt 30s + Hysteresis<br/>PERCLOS · Microsleep · Yawn<br/>Pose · No-Face"]:::logic
+        SCORE["<b>DriverSafetyScorer</b><br/>Điểm 0-100 (A/B/C/D)"]:::logic
+    end
+
+    subgraph S4["TẦNG 4 — ĐẦU RA & GIAO TIẾP"]
+        ALERT["<b>AlertManager</b><br/>HUD + winsound / paplay"]:::out
+        RING["<b>EventRingBuffer</b><br/>150 JPEG RAM → MP4/JPG/JSON<br/>Quota 500MB"]:::out
+        STM["<b>STM32UartWorker</b><br/>UART 115200 · Wire v1 + CRC16"]:::out
+        WEB["<b>DMSWebController</b><br/>REST + MJPEG + Auth/CORS<br/>SPA · WebRTC (MediaMTX)"]:::out
+    end
+
+    MCU[("<b>STM32F103C8</b><br/>LED · Buzzer · Servo · OLED")]:::hw
+    USER(["<b>Trình duyệt /<br/>Companion App</b>"]):::hw
+
+    CAM ==>|frame| FACE
+    CAM --> OCC
+    CAM -.->|push| RING
+
+    FACE ==>|tensor| CORE
+    FACE -->|aligned| GAZE
+    FACE -->|aligned| FID
+    FACE -->|yaw/pitch/roll| TEMP
+    OCC -->|is_occluded| TEMP
+
+    CORE ==>|probs| TEMP
+    GAZE -->|looking_away| SCORE
+    TEMP ==>|TemporalState| SCORE
+
+    TEMP -->|level| ALERT
+    TEMP -->|dump/snapshot| RING
+    TEMP -->|state| STM
+    TEMP --> WEB
+    SCORE --> WEB
+    FID --> WEB
+
+    STM <-->|UART| MCU
+    MCU -.->|status| WEB
+    WEB <-->|HTTP/MJPEG/WebRTC| USER
+
+    style S1 fill:#F1F8E9,stroke:#2E7D32,stroke-dasharray: 5 5
+    style S2 fill:#FFF8E1,stroke:#EF6C00,stroke-dasharray: 5 5
+    style S3 fill:#FAF0FB,stroke:#7B1FA2,stroke-dasharray: 5 5
+    style S4 fill:#FFF5F5,stroke:#C62828,stroke-dasharray: 5 5

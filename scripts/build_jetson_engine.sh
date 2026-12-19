@@ -28,13 +28,18 @@ echo "=== [1/2] Building Core Multi-Task TensorRT FP16 Engine (Mặc định) ==
     --memPoolSize=workspace:1024M \
     --avgRuns=100
 
-echo "=== [2/2] Building Core Multi-Task TensorRT INT8 Engine (Tùy chọn sau kiểm chuẩn) ==="
-"$TRTEXEC" \
-    --onnx="$CORE_ONNX" \
-    --saveEngine="$CORE_INT8" \
-    --fp16 --int8 \
-    --memPoolSize=workspace:1024M \
-    --avgRuns=100
+CALIB_CACHE="${2:-}"
+if [ -n "$CALIB_CACHE" ] && [ -f "$CALIB_CACHE" ]; then
+    echo "=== [2/2] Building Core Multi-Task TensorRT INT8 Engine (có calibration cache: $CALIB_CACHE) ==="
+    "$TRTEXEC" \
+        --onnx="$CORE_ONNX" \
+        --saveEngine="$CORE_INT8" \
+        --fp16 --int8 --calib="$CALIB_CACHE" \
+        --memPoolSize=workspace:1024M \
+        --avgRuns=100
+else
+    echo "=== [2/2] Bỏ qua INT8 Engine (cần truyền đường dẫn --calib cache làm tham số thứ 2 để tránh tụt độ chính xác) ==="
+fi
 
 # Nếu đã có model nhánh Distraction (224x224) thì biên dịch luôn
 DIST_ONNX="$EXPORT_DIR/dms_distraction_static.onnx"

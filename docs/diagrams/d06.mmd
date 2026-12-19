@@ -1,0 +1,19 @@
+flowchart TB
+    subgraph GAZE_MOD["EyeGazeEstimator"]
+        G_IN["aligned_bgr (112x112)"] --> ROI["Cắt 2 ROI mắt (Grayscale)\ny: 28%-46% | R: 18%-46%, L: 54%-82%"]
+        ROI --> PUPIL["GaussianBlur(3x3) -> Ngưỡng 22nd percentile\nTính trọng tâm đồng tử (nx, ny) ∈ [-1, 1]"]
+        PUPIL --> G_DIR["Trung bình 2 mắt (gx, gy)\n|gx| >= 0.36 -> LEFT/RIGHT\n|gy| >= 0.40 -> UP/DOWN, else CENTER"]
+    end
+
+    subgraph ID_MOD["DriverFaceID (QCVN 06:2024)"]
+        I_IN["aligned_bgr (112x112)"] --> HAS_ONNX{"Có mobilefacenet.onnx?"}
+        HAS_ONNX -->|"Yes"| MFN["ONNX Inference -> L2-Norm Embedding"]
+        HAS_ONNX -->|"No"| FB["EqualizeHist 32x32 + Sobel(gx,gy)\nResize 8x8 -> 128D L2-Norm Vector"]
+        MFN & FB --> COS["Cosine Similarity với configs/drivers_db.json\nverified = (best_sim >= 0.72)"]
+    end
+
+    subgraph SCORE_MOD["DriverSafetyScorer (0-100)"]
+        S_IN["TemporalState + gaze.looking_away"] --> COOL{"Hết cooldown 8.0s\ntheo từng loại lỗi?"}
+        COOL -->|"Yes"| PEN["Trừ điểm tích lũy:\nOcclusion/No-Face: -10\nCritical khác: -8\nWarning: -2 | Gaze Away: -1"]
+        PEN --> GRADE["Xếp hạng:\n>=90: A | >=75: B | >=60: C | <60: D"]
+    end
